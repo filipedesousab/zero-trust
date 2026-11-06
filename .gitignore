@@ -1,0 +1,5 @@
+/.vagrant/
+/keys/
+/ldap.conf
+/docker-swarm-token
+/.env

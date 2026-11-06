@@ -1,0 +1,384 @@
+---
+- name: VM ad - Samba AD DC e LAM
+  hosts: localhost
+  connection: local
+  become: yes
+
+  vars:
+    ad_fqdn: "ad.empresa.local"
+    realm: "EMPRESA.LOCAL"
+    domain_netbios: "EMPRESA"
+    ldap_base: "dc=empresa,dc=local"
+    dns_forwarder: "8.8.8.8"
+    ad_admin_password: "{{ lookup('ansible.builtin.env', 'AD_DEFAULT_PASS') }}"
+    lam_server_url: "ldaps://{{ ad_fqdn }}:636"
+    lam_config_dir: "/var/lib/ldap-account-manager/config"
+    lam_profile: "empresa"
+    lam_profile_password: "{{ lookup('ansible.builtin.env', 'LAM_PROFILE_PASS') }}"
+    lam_master_password: "{{ lookup('ansible.builtin.env', 'LAM_MASTER_PASS') }}"
+
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+
+  handlers:
+    - name: reiniciar apache
+      ansible.builtin.systemd:
+        name: apache2
+        state: restarted
+
+  tasks:
+    - name: Conferir variaveis do .env
+      ansible.builtin.assert:
+        that:
+          - ad_admin_password | length > 0
+          - lam_profile_password | length > 0
+          - lam_master_password | length > 0
+        fail_msg: "Alguma variável vazia! Garanta que as variaveis estão presentes no .env e execute o playbook pelo scripts/provision-ad.sh"
+        quiet: true
+
+    # pelo FQDN: o nome curto tambem resolve para 127.0.1.1
+    - name: Descobrir o IP do DC
+      ansible.builtin.command: getent ahostsv4 {{ ad_fqdn }}
+      register: ad_ip_lookup
+      changed_when: false
+
+    - name: Guardar o IP do DC
+      ansible.builtin.set_fact:
+        ad_ip: "{{ ad_ip_lookup.stdout_lines[0].split()[0] }}"
+
+    - name: Recusar IP de loopback
+      ansible.builtin.assert:
+        that:
+          - not ad_ip.startswith('127.')
+        fail_msg: "{{ ad_fqdn }} resolveu para {{ ad_ip }}, confira o /etc/hosts"
+        quiet: true
+
+    - name: Responder o realm do krb5-config
+      ansible.builtin.debconf:
+        name: krb5-config
+        question: krb5-config/default_realm
+        value: "{{ realm }}"
+        vtype: string
+
+    - name: Instalar Samba e ferramentas
+      ansible.builtin.apt:
+        name:
+          - samba
+          - samba-ad-dc
+          - samba-dsdb-modules
+          - samba-vfs-modules
+          - smbclient
+          - winbind
+          - krb5-user
+          - ldb-tools
+          - ldap-utils
+          - bind9-host
+        state: present
+        update_cache: yes
+
+    - name: Desabilitar smbd, nmbd e winbind
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: stopped
+        enabled: false
+        masked: true
+      loop:
+        - smbd
+        - nmbd
+        - winbind
+      failed_when: false
+
+    - name: Desmascarar o samba-ad-dc
+      ansible.builtin.systemd:
+        name: samba-ad-dc
+        masked: false
+
+    - name: Verificar se o dominio ja existe
+      ansible.builtin.stat:
+        path: /var/lib/samba/private/sam.ldb
+      register: sam_ldb
+
+    - name: Remover o smb.conf padrao
+      ansible.builtin.file:
+        path: /etc/samba/smb.conf
+        state: absent
+      when: not sam_ldb.stat.exists
+
+    - name: Provisionar o dominio
+      ansible.builtin.command:
+        argv:
+          - samba-tool
+          - domain
+          - provision
+          - --use-rfc2307
+          - --realm={{ realm }}
+          - --domain={{ domain_netbios }}
+          - --server-role=dc
+          - --dns-backend=SAMBA_INTERNAL
+          - --adminpass={{ ad_admin_password }}
+          - --host-ip={{ ad_ip }}
+          - --option=interfaces=lo {{ ad_ip }}
+          - --option=bind interfaces only=yes
+          - --option=dns forwarder={{ dns_forwarder }}
+      when: not sam_ldb.stat.exists
+
+    - name: Copiar o krb5.conf do Samba
+      ansible.builtin.copy:
+        src: /var/lib/samba/private/krb5.conf
+        dest: /etc/krb5.conf
+        remote_src: yes
+        mode: '0644'
+
+    - name: Iniciar o samba-ad-dc
+      ansible.builtin.systemd:
+        name: samba-ad-dc
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: Criar /etc/systemd/resolved.conf.d
+      ansible.builtin.file:
+        path: /etc/systemd/resolved.conf.d
+        state: directory
+        mode: '0755'
+
+    - name: Apontar o DNS para o DC
+      ansible.builtin.copy:
+        dest: /etc/systemd/resolved.conf.d/00-samba-ad.conf
+        mode: '0644'
+        content: |
+          [Resolve]
+          DNS=127.0.0.1
+          Domains={{ ldap_base | replace('dc=', '') | replace(',', '.') }}
+          DNSStubListener=no
+      register: resolved_conf
+
+    - name: Reiniciar o systemd-resolved
+      ansible.builtin.systemd:
+        name: systemd-resolved
+        state: restarted
+      when: resolved_conf.changed
+
+    - name: Ligar /etc/resolv.conf ao resolv.conf do resolved
+      ansible.builtin.file:
+        src: /run/systemd/resolve/resolv.conf
+        dest: /etc/resolv.conf
+        state: link
+        force: yes
+
+    - name: Aguardar o ca.pem do Samba
+      ansible.builtin.wait_for:
+        path: /var/lib/samba/private/tls/ca.pem
+        state: present
+        timeout: 120
+
+    - name: Instalar a CA do Samba no sistema
+      ansible.builtin.copy:
+        src: /var/lib/samba/private/tls/ca.pem
+        dest: /usr/local/share/ca-certificates/samba-ad-empresa.crt
+        remote_src: yes
+        mode: '0644'
+      register: samba_ca
+
+    - name: Atualizar os certificados
+      ansible.builtin.command: update-ca-certificates
+      when: samba_ca.changed
+
+    - name: Criar /vagrant/keys
+      ansible.builtin.file:
+        path: /vagrant/keys/
+        state: directory
+        mode: '0755'
+
+    - name: Copiar a CA para /vagrant/keys/ca.pem
+      ansible.builtin.copy:
+        src: /var/lib/samba/private/tls/ca.pem
+        dest: /vagrant/keys/ca.pem
+        remote_src: yes
+        mode: '0644'
+
+    - name: Gerar /vagrant/ldap.conf para o JumpServer
+      ansible.builtin.copy:
+        dest: /vagrant/ldap.conf
+        mode: '0644'
+        content: |
+          REFERRALS off
+          TLS_CACERT /usr/local/share/ca-certificates/samba-ad.crt
+
+    - name: Configurar o cliente LDAP
+      ansible.builtin.copy:
+        dest: /etc/ldap/ldap.conf
+        mode: '0644'
+        content: |
+          BASE    {{ ldap_base }}
+          URI     {{ lam_server_url }}
+          TLS_CACERT /etc/ssl/certs/ca-certificates.crt
+
+    - name: Instalar Apache e LAM
+      ansible.builtin.apt:
+        name:
+          - apache2
+          - ldap-account-manager
+        state: present
+        update_cache: yes
+
+    - name: Verificar se o perfil do LAM existe
+      ansible.builtin.stat:
+        path: "{{ lam_config_dir }}/{{ lam_profile }}.conf"
+      register: lam_profile_file
+
+    # formato do LAM 9: {CRYPT-SHA512}<hash> <base64 do salt>
+    - name: Gerar os hashes das senhas do LAM
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          generate_hash() {
+            local salt hash
+            salt=$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9./' | head -c 16)
+            hash=$(openssl passwd -6 -salt "$salt" "$1")
+            printf '{CRYPT-SHA512}%s %s' "$hash" "$(printf '%s' "$salt" | base64)"
+          }
+          generate_hash "{{ lam_profile_password }}" > /tmp/.lam_profile_hash
+          generate_hash "{{ lam_master_password }}"  > /tmp/.lam_master_hash
+          cat /tmp/.lam_profile_hash; echo; cat /tmp/.lam_master_hash
+      register: lam_hashes
+      when: not lam_profile_file.stat.exists
+      changed_when: false
+
+    - name: Ler o perfil de exemplo do LAM
+      ansible.builtin.slurp:
+        src: "{{ lam_config_dir }}/windows_samba4.sample.conf"
+      register: lam_sample
+      when: not lam_profile_file.stat.exists
+
+    - name: Criar o perfil do LAM
+      ansible.builtin.copy:
+        dest: "{{ lam_config_dir }}/{{ lam_profile }}.conf"
+        owner: www-data
+        group: www-data
+        mode: '0600'
+        content: >-
+          {{ lam_sample.content | b64decode | from_json | combine({
+               'ServerURL': lam_server_url,
+               'Admins': 'cn=Administrator,cn=Users,' ~ ldap_base,
+               'Passwd': lam_hashes.stdout_lines[0],
+               'serverDisplayName': 'EMPRESA AD (' ~ ad_ip ~ ')',
+               'activeTypes': 'user,group,host',
+               'loginSearchSuffix': ldap_base,
+               'timeZone': 'America/Recife',
+               'typeSettings': {
+                 'suffix_user': ldap_base,
+                 'suffix_group': ldap_base,
+                 'suffix_host': 'CN=Computers,' ~ ldap_base
+               }
+             }, recursive=True) | to_nice_json }}
+      when: not lam_profile_file.stat.exists
+
+    - name: Ler o perfil do LAM
+      ansible.builtin.slurp:
+        src: "{{ lam_config_dir }}/{{ lam_profile }}.conf"
+      register: lam_current
+
+    - name: Corrigir a ServerURL do perfil
+      ansible.builtin.copy:
+        dest: "{{ lam_config_dir }}/{{ lam_profile }}.conf"
+        owner: www-data
+        group: www-data
+        mode: '0600'
+        content: >-
+          {{ lam_current.content | b64decode | from_json
+             | combine({'ServerURL': lam_server_url}) | to_nice_json }}
+      when: (lam_current.content | b64decode | from_json).ServerURL != lam_server_url
+      notify: reiniciar apache
+
+    - name: Definir a senha mestre e o perfil padrao do LAM
+      ansible.builtin.copy:
+        dest: /etc/ldap-account-manager/config.cfg
+        owner: www-data
+        group: www-data
+        mode: '0600'
+        content: >-
+          {{ (lookup('file', '/etc/ldap-account-manager/config.cfg') | from_json)
+             | combine({
+                 'password': lam_hashes.stdout_lines[1],
+                 'default': lam_profile
+               }) | to_nice_json }}
+      when: not lam_profile_file.stat.exists
+
+    - name: Apagar os hashes temporarios
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /tmp/.lam_profile_hash
+        - /tmp/.lam_master_hash
+
+    - name: Ligar o conf do LAM no Apache
+      ansible.builtin.file:
+        src: /etc/ldap-account-manager/apache.conf
+        dest: /etc/apache2/conf-available/ldap-account-manager.conf
+        state: link
+        force: yes
+
+    - name: Habilitar o conf do LAM
+      ansible.builtin.command: a2enconf ldap-account-manager
+      register: a2enconf_lam
+      changed_when: "'already enabled' not in a2enconf_lam.stdout"
+      notify: reiniciar apache
+
+    - name: Iniciar o Apache
+      ansible.builtin.systemd:
+        name: apache2
+        enabled: true
+        state: started
+
+    - name: Aplicar handlers
+      ansible.builtin.meta: flush_handlers
+
+    - name: Aguardar a porta 636
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 636
+        timeout: 120
+
+    - name: Testar o dominio
+      ansible.builtin.command: samba-tool domain info 127.0.0.1
+      changed_when: false
+
+    - name: Testar o registro SRV do LDAP
+      ansible.builtin.command: host -t SRV _ldap._tcp.{{ realm | lower }} 127.0.0.1
+      changed_when: false
+
+    - name: Testar LDAP anonimo
+      ansible.builtin.command: ldbsearch -H ldap://127.0.0.1 -s base -b "" defaultNamingContext
+      changed_when: false
+
+    - name: Testar bind do Administrator via LDAPS
+      ansible.builtin.command:
+        argv:
+          - ldapsearch
+          - -x
+          - -H
+          - "{{ lam_server_url }}"
+          - -D
+          - "cn=Administrator,cn=Users,{{ ldap_base }}"
+          - -w
+          - "{{ ad_admin_password }}"
+          - -b
+          - "{{ ldap_base }}"
+          - -s
+          - base
+          - dn
+      changed_when: false
+
+    - name: Aguardar a porta 80
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 80
+        timeout: 60
+
+    - name: Testar o LAM
+      ansible.builtin.uri:
+        url: "http://127.0.0.1/lam/"
+        status_code: [200, 302]

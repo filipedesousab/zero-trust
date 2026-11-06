@@ -1,0 +1,152 @@
+---
+- name: VM ad - usuarios e grupos
+  hosts: localhost
+  connection: local
+  become: yes
+
+  vars:
+    ldap_base: "dc=empresa,dc=local"
+    ldap_url: "ldaps://ad.empresa.local:636"
+    ad_admin_dn: "cn=Administrator,cn=Users,dc=empresa,dc=local"
+    ad_admin_password: "{{ lookup('ansible.builtin.env', 'AD_DEFAULT_PASS') }}"
+    users_container: "CN=Users,dc=empresa,dc=local"
+    default_password: "{{ lookup('ansible.builtin.env', 'AD_DEFAULT_PASS') }}"
+    ssh_user: "{{ lookup('ansible.builtin.env', 'AD_SSH_USER') }}"
+    sudo_user: "{{ lookup('ansible.builtin.env', 'AD_SUDO_USER') }}"
+
+    ad_groups:
+      - name: "ssh-teste"
+        desc: "Acesso ao asset teste"
+      - name: "sudo-teste"
+        desc: "Sudo na VM teste"
+
+    ad_users:
+      - login: "{{ ssh_user }}"
+        given_name: "Usuario"
+        surname: "Acesso"
+        groups:
+          - ssh-teste
+
+      - login: "{{ sudo_user }}"
+        given_name: "Usuario"
+        surname: "Sudo"
+        groups:
+          - ssh-teste
+          - sudo-teste
+
+  tasks:
+    - name: Conferir variaveis do .env
+      ansible.builtin.assert:
+        that:
+          - ad_admin_password | length > 0
+          - default_password | length > 0
+          - ssh_user | length > 0
+          - sudo_user | length > 0
+        fail_msg: "Alguma variável vazia! Garanta que as variaveis estão presentes no .env e execute o playbook pelo scripts/provision-ad.sh"
+        quiet: true
+
+    - name: Listar grupos
+      ansible.builtin.command: samba-tool group list
+      register: existing_groups
+      changed_when: false
+
+    - name: Criar grupos
+      ansible.builtin.command:
+        argv:
+          - samba-tool
+          - group
+          - add
+          - "{{ item.name }}"
+          - "--group-scope=Global"
+          - "--group-type=Security"
+          - "--description={{ item.desc }}"
+      loop: "{{ ad_groups }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: item.name not in existing_groups.stdout_lines
+
+    - name: Listar usuarios
+      ansible.builtin.command: samba-tool user list
+      register: existing_users
+      changed_when: false
+
+    - name: Criar usuarios
+      ansible.builtin.command:
+        argv:
+          - samba-tool
+          - user
+          - create
+          - "{{ item.login }}"
+          - "{{ default_password }}"
+          - "--given-name={{ item.given_name }}"
+          - "--surname={{ item.surname }}"
+          - "--use-username-as-cn"
+      loop: "{{ ad_users }}"
+      loop_control:
+        label: "{{ item.login }}"
+      when: item.login not in existing_users.stdout_lines
+      no_log: true
+
+    # so troca a senha se o bind falhar
+    - name: Definir a senha dos usuarios
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -uo pipefail
+          DN="CN={{ item.login }},{{ users_container }}"
+          if ldapsearch -x -LLL -H '{{ ldap_url }}' \
+               -D "$DN" -w '{{ default_password }}' \
+               -b "$DN" -s base dn >/dev/null 2>&1; then
+            exit 0
+          fi
+          samba-tool user setpassword '{{ item.login }}' \
+            --newpassword='{{ default_password }}' >/dev/null
+          echo "CHANGED"
+      loop: "{{ ad_users }}"
+      loop_control:
+        label: "{{ item.login }}"
+      register: password_res
+      changed_when: "'CHANGED' in password_res.stdout"
+      no_log: true
+
+    # DONT_EXPIRE_PASSWD = 0x10000
+    - name: Senha sem expiracao
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          DN="CN={{ item.login }},{{ users_container }}"
+          UAC=$(ldapsearch -x -LLL -H '{{ ldap_url }}' \
+                  -D '{{ ad_admin_dn }}' -w '{{ ad_admin_password }}' \
+                  -b "$DN" -s base userAccountControl \
+                | awk '/^userAccountControl:/{print $2}')
+          NEW_UAC=$(( UAC | 65536 ))
+          [ "$UAC" = "$NEW_UAC" ] && exit 0
+          printf 'dn: %s\nchangetype: modify\nreplace: userAccountControl\nuserAccountControl: %s\n' \
+            "$DN" "$NEW_UAC" \
+            | ldapmodify -x -H '{{ ldap_url }}' \
+                -D '{{ ad_admin_dn }}' -w '{{ ad_admin_password }}' >/dev/null
+          echo "CHANGED"
+      loop: "{{ ad_users }}"
+      loop_control:
+        label: "{{ item.login }}"
+      register: uac_res
+      changed_when: "'CHANGED' in uac_res.stdout"
+
+    - name: Adicionar usuarios aos grupos
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          CURRENT_GROUPS=$(samba-tool user getgroups '{{ item.login }}' 2>/dev/null || true)
+          for g in {{ item.groups | join(' ') }}; do
+            if ! grep -qx "$g" <<< "$CURRENT_GROUPS"; then
+              samba-tool group addmembers "$g" '{{ item.login }}' >/dev/null
+              echo "CHANGED"
+            fi
+          done
+      loop: "{{ ad_users }}"
+      loop_control:
+        label: "{{ item.login }}"
+      register: memb_res
+      changed_when: "'CHANGED' in memb_res.stdout"

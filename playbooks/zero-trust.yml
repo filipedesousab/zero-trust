@@ -1,0 +1,85 @@
+---
+- name: VM zero-trust - worker do Swarm
+  hosts: localhost
+  connection: local
+  become: yes
+  vars:
+    manager_host: "manager"
+    stack_dir: "/opt/zero-trust"
+    jms_image: "jumpserver/jms_all:latest"
+
+  pre_tasks:
+    - name: Ler /vagrant/docker-swarm-token
+      ansible.builtin.set_fact:
+        swarm_token: "{{ (lookup('ansible.builtin.file', '/vagrant/docker-swarm-token', errors='ignore') or '') | trim }}"
+
+    - name: Conferir o token
+      ansible.builtin.fail:
+        msg: "/vagrant/docker-swarm-token nao existe ou esta vazio, rode o provision-manager.sh antes"
+      when: swarm_token | length == 0
+
+  tasks:
+    - name: Instalar dependencias
+      ansible.builtin.apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gnupg
+          - lsb-release
+        state: present
+        update_cache: yes
+
+    - name: Baixar a chave do repositorio do Docker
+      ansible.builtin.shell: |
+        install -m 0755 -d /etc/apt/keyrings
+        curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+        chmod a+r /etc/apt/keyrings/docker.asc
+      args:
+        creates: /etc/apt/keyrings/docker.asc
+
+    - name: Adicionar o repositorio do Docker
+      ansible.builtin.apt_repository:
+        repo: "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu {{ ansible_facts['distribution_release'] }} stable"
+        state: present
+        filename: docker
+
+    - name: Instalar o Docker
+      ansible.builtin.apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+        update_cache: yes
+
+    - name: Iniciar o Docker
+      ansible.builtin.systemd:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Verificar o estado do Swarm
+      ansible.builtin.command: docker info --format '{% raw %}{{.Swarm.LocalNodeState}}{% endraw %}'
+      register: swarm_status
+      changed_when: false
+
+    - name: Criar o diretorio do Postgres
+      ansible.builtin.file:
+        path: "{{ stack_dir }}/jumpserver/db"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Baixar a imagem do JumpServer
+      ansible.builtin.command: docker pull {{ jms_image }}
+      register: jms_pull
+      changed_when: "'Image is up to date' not in jms_pull.stdout"
+
+    - name: Entrar no Swarm
+      ansible.builtin.command: >
+        docker swarm join --token {{ swarm_token }} {{ manager_host }}:2377
+      when: swarm_status.stdout != 'active'

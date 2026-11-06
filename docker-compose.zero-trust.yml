@@ -1,0 +1,74 @@
+# JMS_* e IP_* sao preenchidos pelo playbook do manager a partir do .env
+networks:
+  empresa_net:
+    driver: overlay
+    attachable: true
+
+services:
+  jumpserver:
+    image: jumpserver/jms_all:latest
+    environment:
+      - SECRET_KEY=${JMS_SECRET_KEY}
+      - BOOTSTRAP_TOKEN=${JMS_BOOTSTRAP_TOKEN}
+      - DB_HOST=db
+      - DB_PORT=5432
+      - DB_USER=postgres
+      - DB_PASSWORD=${JMS_DB_PASS}
+      - DB_NAME=jumpserver
+      - DOMAINS=127.0.0.1:8082,localhost:8082,zero-trust
+      - REDIS_HOST=redis
+      - REDIS_PASSWORD=${JMS_REDIS_PASS}
+      - LDAPTLS_CACERT=/usr/local/share/ca-certificates/samba-ad.crt
+    volumes:
+      - /vagrant/keys/ca.pem:/usr/local/share/ca-certificates/samba-ad.crt:ro
+      - /vagrant/ldap.conf:/etc/ldap/ldap.conf:ro
+    extra_hosts:
+      - "ad.empresa.local:${IP_AD}"
+      - "ad:${IP_AD}"
+      - "manager:${IP_MANAGER}"
+      - "zero-trust:${IP_ZERO_TRUST}"
+      - "teste:${IP_TESTE}"
+    networks:
+      - empresa_net
+    ports:
+      - "80:80"
+      - "2222:2222"
+    depends_on:
+      - db
+      - redis
+    deploy:
+      placement:
+        constraints:
+          - "node.hostname == zero-trust"
+      restart_policy:
+        condition: any
+
+  db:
+    image: postgres:15
+    environment:
+      - POSTGRES_PASSWORD=${JMS_DB_PASS}
+      - POSTGRES_DB=jumpserver
+    volumes:
+      - /opt/zero-trust/jumpserver/db:/var/lib/postgresql/data
+    networks:
+      - empresa_net
+    ports:
+      - "5432:5432"
+    deploy:
+      placement:
+        constraints:
+          - "node.hostname == zero-trust"
+      restart_policy:
+        condition: any
+
+  redis:
+    image: redis:alpine
+    command: redis-server --requirepass ${JMS_REDIS_PASS}
+    networks:
+      - empresa_net
+    deploy:
+      placement:
+        constraints:
+          - "node.hostname == zero-trust"
+      restart_policy:
+        condition: any

@@ -1,0 +1,116 @@
+---
+- name: VM manager - Swarm e deploy da stack
+  hosts: localhost
+  connection: local
+  become: yes
+  vars:
+    stack_dir: "/opt/zero-trust"
+    compose_file: "docker-compose.zero-trust.yml"
+    compose_src: "/vagrant/{{ compose_file }}"
+    intnet_iface: "eth1"
+    compose_vars:
+      JMS_SECRET_KEY: "{{ lookup('ansible.builtin.env', 'JMS_SECRET_KEY') }}"
+      JMS_BOOTSTRAP_TOKEN: "{{ lookup('ansible.builtin.env', 'JMS_BOOTSTRAP_TOKEN') }}"
+      JMS_DB_PASS: "{{ lookup('ansible.builtin.env', 'JMS_DB_PASS') }}"
+      JMS_REDIS_PASS: "{{ lookup('ansible.builtin.env', 'JMS_REDIS_PASS') }}"
+      IP_AD: "{{ lookup('ansible.builtin.env', 'IP_AD') }}"
+      IP_MANAGER: "{{ lookup('ansible.builtin.env', 'IP_MANAGER') }}"
+      IP_ZERO_TRUST: "{{ lookup('ansible.builtin.env', 'IP_ZERO_TRUST') }}"
+      IP_TESTE: "{{ lookup('ansible.builtin.env', 'IP_TESTE') }}"
+
+  tasks:
+    - name: Conferir variaveis do .env
+      ansible.builtin.assert:
+        that: compose_vars[item] | length > 0
+        fail_msg: "{{ item }} vazia! Garanta que a variável está presente no .env e execute o playbook pelo scripts/provision-manager.sh"
+        quiet: true
+      loop: "{{ compose_vars.keys() | list }}"
+
+    - name: Instalar dependencias
+      ansible.builtin.apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gnupg
+          - lsb-release
+          - git
+        state: present
+        update_cache: yes
+
+    - name: Baixar a chave do repositorio do Docker
+      ansible.builtin.shell: |
+        install -m 0755 -d /etc/apt/keyrings
+        curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+        chmod a+r /etc/apt/keyrings/docker.asc
+      args:
+        creates: /etc/apt/keyrings/docker.asc
+
+    - name: Adicionar o repositorio do Docker
+      ansible.builtin.apt_repository:
+        repo: "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu {{ ansible_facts['distribution_release'] }} stable"
+        state: present
+        filename: docker
+
+    - name: Instalar o Docker
+      ansible.builtin.apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+        update_cache: yes
+
+    - name: Iniciar o Docker
+      ansible.builtin.systemd:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Aguardar o docker.sock
+      ansible.builtin.wait_for:
+        path: /var/run/docker.sock
+        state: present
+        timeout: 60
+
+    - name: Iniciar o Swarm
+      ansible.builtin.command: docker swarm init --advertise-addr {{ intnet_iface }}
+      register: swarm_init
+      failed_when: swarm_init.rc != 0 and "This node is already part of a swarm" not in swarm_init.stderr
+
+    - name: Pegar o token de join
+      ansible.builtin.command: docker swarm join-token -q worker
+      register: swarm_token_cmd
+      changed_when: false
+
+    - name: Gravar o token em /vagrant/docker-swarm-token
+      ansible.builtin.copy:
+        content: "{{ swarm_token_cmd.stdout | trim }}\n"
+        dest: "/vagrant/docker-swarm-token"
+        mode: '0644'
+      when: swarm_token_cmd.stdout | trim | length > 0
+
+    - name: Criar {{ stack_dir }}
+      ansible.builtin.file:
+        path: "{{ stack_dir }}"
+        state: directory
+        mode: '0755'
+
+    - name: Gerar o compose com os valores do .env
+      ansible.builtin.copy:
+        content: |
+          {% set ns = namespace(txt=lookup('ansible.builtin.file', compose_src)) %}
+          {% for k, v in compose_vars.items() %}
+          {% set ns.txt = ns.txt | replace('${' ~ k ~ '}', v) %}
+          {% endfor %}
+          {{ ns.txt }}
+        dest: "{{ stack_dir }}/{{ compose_file }}"
+        mode: '0600'
+
+    - name: Deploy da stack
+      ansible.builtin.command: >
+        docker stack deploy -c {{ stack_dir }}/{{ compose_file }} empresa_stack
+      register: stack_deploy
+      changed_when: "'No changes' not in stack_deploy.stdout"

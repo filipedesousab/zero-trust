@@ -1,0 +1,247 @@
+---
+# sudo do suporte so em sessao SSH aberta por chave (detalhes no README)
+- name: VM teste - controle do sudo
+  hosts: localhost
+  connection: local
+  become: yes
+
+  vars:
+    gate_user: "suporte"
+    state_dir: "/run/jms-auth"
+    sudo_pub: "/vagrant/keys/sudo.pub"
+    broker_ip: "{{ lookup('ansible.builtin.env', 'IP_ZERO_TRUST') }}"
+    ad_ip: "{{ lookup('ansible.builtin.env', 'IP_AD') }}"
+    manager_ip: "{{ lookup('ansible.builtin.env', 'IP_MANAGER') }}"
+
+  tasks:
+    - name: Conferir variaveis do .env
+      ansible.builtin.assert:
+        that:
+          - broker_ip | length > 0
+          - ad_ip | length > 0
+          - manager_ip | length > 0
+        fail_msg: "Alguma variável vazia! Garanta que as variaveis estão presentes no .env e execute o playbook pelo scripts/provision-teste.sh"
+        quiet: true
+
+    - name: Verificar {{ sudo_pub }}
+      ansible.builtin.stat:
+        path: "{{ sudo_pub }}"
+      register: pub_key
+
+    - name: Parar se nao houver chave publica
+      ansible.builtin.fail:
+        msg: "{{ sudo_pub }} nao encontrado, rode o provision-zero-trust.sh antes"
+      when: not pub_key.stat.exists
+
+    - name: Pegar o uid do {{ gate_user }}
+      ansible.builtin.command: id -u {{ gate_user }}
+      register: gate_uid_cmd
+      changed_when: false
+
+    - name: Guardar o uid
+      ansible.builtin.set_fact:
+        gate_uid: "{{ gate_uid_cmd.stdout }}"
+
+    - name: Ver para onde aponta /usr/bin/sudo
+      ansible.builtin.command: readlink -f /usr/bin/sudo
+      register: sudo_bin
+      changed_when: false
+
+    # sudo-rs nao roda a pilha session do PAM
+    - name: Trocar sudo-rs pelo sudo classico
+      ansible.builtin.command: >-
+        update-alternatives --set sudo /usr/bin/sudo.ws
+      when: "'cargo' in sudo_bin.stdout"
+
+    - name: Versao do sudo
+      ansible.builtin.command: sudo --version
+      register: sudo_ver
+      changed_when: false
+
+    - name: Parar se o sudo nao for o classico
+      ansible.builtin.fail:
+        msg: "/usr/bin/sudo aponta para {{ sudo_bin.stdout }}, o gate precisa do sudo classico"
+      when: "'Sudo version' not in sudo_ver.stdout"
+
+    - name: Criar diretorios de estado
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ state_dir }}", mode: '0755' }
+        - { path: "{{ state_dir }}/conn", mode: '0700' }
+        - { path: "{{ state_dir }}/sess", mode: '0755' }
+
+    - name: tmpfiles.d para recriar os diretorios no boot
+      ansible.builtin.copy:
+        dest: /etc/tmpfiles.d/jms-auth.conf
+        mode: '0644'
+        content: |
+          d {{ state_dir }}       0755 root root -
+          d {{ state_dir }}/conn  0700 root root -
+          d {{ state_dir }}/sess  0755 root root -
+
+    - name: Instalar jms-auth-mark.sh
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/jms-auth-mark.sh
+        owner: root
+        group: root
+        mode: '0750'
+        content: |
+          #!/bin/sh
+          # so roda em login por senha (chave nao passa pela pilha auth)
+          D="{{ state_dir }}"
+          /bin/mkdir -p $D/conn 2>/dev/null
+          KEY="$D/conn/${PAM_USER:-unknown}@${PAM_RHOST:-unknown}"
+          n=$(/bin/cat "$KEY" 2>/dev/null || /bin/echo 0)
+          /bin/echo $((n + 1)) > "$KEY" 2>/dev/null
+          exit 0
+
+    - name: Instalar jms-session-map.sh
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/jms-session-map.sh
+        owner: root
+        group: root
+        mode: '0750'
+        content: |
+          #!/bin/sh
+          # $PPID e o sshd [priv] da conexao
+          D="{{ state_dir }}"
+          TYPE="${PAM_TYPE:-}"
+          /bin/mkdir -p $D/conn $D/sess 2>/dev/null
+          case "$TYPE" in
+            open_session)
+              SESS="$PPID"
+              KEY="$D/conn/${PAM_USER:-unknown}@${PAM_RHOST:-unknown}"
+              n=$(/bin/cat "$KEY" 2>/dev/null || /bin/echo 0)
+              if [ "$n" -gt 0 ] 2>/dev/null; then
+                METHOD=password
+                /bin/echo $((n - 1)) > "$KEY" 2>/dev/null
+              else
+                METHOD=publickey
+              fi
+              /bin/echo "$METHOD" > "$D/sess/$SESS" 2>/dev/null
+              /bin/chmod 644 "$D/sess/$SESS" 2>/dev/null
+              /usr/bin/find $D/conn -type f -mmin +5 -delete 2>/dev/null
+              ;;
+            close_session)
+              /bin/rm -f "$D/sess/$PPID" 2>/dev/null
+              ;;
+          esac
+          exit 0
+
+    - name: Instalar jms-sudo-gate.sh
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/jms-sudo-gate.sh
+        owner: root
+        group: root
+        mode: '0750'
+        content: |
+          #!/bin/sh
+          D="{{ state_dir }}"
+          TARGET="{{ gate_user }}"
+          TARGET_UID="{{ gate_uid }}"
+          p=$$
+          i=0
+          found=""
+          while [ "$i" -lt 10 ]; do
+            p=$(/bin/sed -n 's/^PPid:[[:space:]]*//p' /proc/$p/status 2>/dev/null)
+            [ -z "$p" ] && break
+            [ "$p" = "1" ] || [ "$p" = "0" ] && break
+            cmd=$(/usr/bin/tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null)
+            if /bin/echo "$cmd" | /bin/grep -q "sshd.*$TARGET.*\[priv\]"; then
+              found=$p
+              break
+            fi
+            i=$((i + 1))
+          done
+          if [ -n "$found" ]; then
+            if [ -r "$D/sess/$found" ]; then
+              METHOD=$(/bin/cat "$D/sess/$found")
+              [ "$METHOD" = "publickey" ] && exit 0
+            fi
+            exit 1
+          fi
+          # fora de sessao ssh: nega para o usuario alvo, libera os outros
+          p=$$
+          i=0
+          while [ "$i" -lt 10 ]; do
+            uid=$(/bin/sed -n 's/^Uid:[[:space:]]*//p' /proc/$p/status 2>/dev/null | /usr/bin/cut -f1)
+            [ "$uid" = "$TARGET_UID" ] && exit 1
+            p=$(/bin/sed -n 's/^PPid:[[:space:]]*//p' /proc/$p/status 2>/dev/null)
+            [ -z "$p" ] && break
+            [ "$p" = "1" ] || [ "$p" = "0" ] && break
+            i=$((i + 1))
+          done
+          exit 0
+
+    - name: Ler {{ sudo_pub }}
+      ansible.builtin.command: /bin/cat {{ sudo_pub }}
+      register: sudo_key
+      changed_when: false
+
+    - name: Criar ~/.ssh do {{ gate_user }} (dono root)
+      ansible.builtin.file:
+        path: "/home/{{ gate_user }}/.ssh"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Instalar o authorized_keys
+      ansible.builtin.copy:
+        dest: "/home/{{ gate_user }}/.ssh/authorized_keys"
+        owner: root
+        group: root
+        mode: '0644'
+        content: "from=\"{{ ad_ip }},{{ manager_ip }},{{ broker_ip }},zero-trust,manager,ad\" {{ sudo_key.stdout }}\n"
+
+    - name: Liberar senha no ssh para o {{ gate_user }} vindo do JumpServer
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/10-jms-suporte.conf
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          Match User {{ gate_user }} Address {{ broker_ip }}
+              PasswordAuthentication yes
+              KbdInteractiveAuthentication yes
+
+    - name: Recarregar o sshd
+      ansible.builtin.shell: |
+        sshd -t && (systemctl reload ssh 2>/dev/null || systemctl reload sshd)
+      changed_when: false
+
+    - name: "PAM sshd: jms-auth-mark.sh depois do common-auth"
+      ansible.builtin.lineinfile:
+        path: /etc/pam.d/sshd
+        line: 'auth optional pam_exec.so quiet /usr/local/sbin/jms-auth-mark.sh'
+        insertafter: '^@include common-auth'
+        state: present
+
+    - name: "PAM sshd: jms-session-map.sh"
+      ansible.builtin.lineinfile:
+        path: /etc/pam.d/sshd
+        line: 'session optional pam_exec.so quiet /usr/local/sbin/jms-session-map.sh'
+        insertbefore: BOF
+        state: present
+
+    - name: "PAM sudo: jms-sudo-gate.sh"
+      ansible.builtin.lineinfile:
+        path: /etc/pam.d/sudo
+        line: 'session required pam_exec.so /usr/local/sbin/jms-sudo-gate.sh'
+        insertbefore: BOF
+        state: present
+
+    - name: Conferir as linhas do PAM
+      ansible.builtin.command: grep -c "{{ item.pattern }}" {{ item.file }}
+      register: pam_check
+      changed_when: false
+      failed_when: pam_check.stdout|int == 0
+      loop:
+        - { pattern: "auth optional pam_exec.so quiet /usr/local/sbin/jms-auth-mark.sh", file: /etc/pam.d/sshd }
+        - { pattern: "session optional pam_exec.so quiet /usr/local/sbin/jms-session-map.sh", file: /etc/pam.d/sshd }
+        - { pattern: "session required pam_exec.so /usr/local/sbin/jms-sudo-gate.sh", file: /etc/pam.d/sudo }
